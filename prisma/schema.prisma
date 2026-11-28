@@ -1,0 +1,690 @@
+// Credit Saint Relief — data model
+// Production target: PostgreSQL (Neon). Money is always stored as integer cents.
+// JSON is stored as text with versioned helpers so it stays portable and auditable.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Identity & access
+// ---------------------------------------------------------------------------
+
+model User {
+  id              String    @id @default(cuid())
+  email           String    @unique
+  passwordHash    String
+  emailVerifiedAt DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  profile        ApplicantProfile?
+  applications   Application[]
+  sessions       Session[]
+  consents       ConsentRecord[]
+  paymentMethods PaymentMethodReference[]
+  notifications  Notification[]
+  secureTokens   SecureToken[]
+
+  @@index([emailVerifiedAt])
+}
+
+model ApplicantProfile {
+  id           String   @id @default(cuid())
+  userId       String   @unique
+  firstName    String?
+  lastName     String?
+  phone        String?
+  addressLine1 String?
+  addressLine2 String?
+  city         String?
+  state        String?
+  zip          String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([state])
+}
+
+model AdminUser {
+  id                   String    @id @default(cuid())
+  email                String    @unique
+  name                 String
+  passwordHash         String
+  role                 String
+  totpSecretCiphertext String?
+  totpEnabled          Boolean   @default(false)
+  active               Boolean   @default(true)
+  lastLoginAt          DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  sessions                Session[]
+  identityReviews         IdentityDocument[]             @relation("IdentityReviewer")
+  personalInfoReviews     PersonalInformationSubmission[] @relation("PersonalInfoReviewer")
+  financeReviews          FinanceReview[]                @relation("FinanceReviewer")
+  executedAttempts        CreditorPaymentAttempt[]       @relation("AttemptExecutor")
+  refundsApproved         RefundCase[]                   @relation("RefundApprover")
+  refundsExecuted         RefundCase[]                   @relation("RefundExecutor")
+
+  @@index([role, active])
+}
+
+model Session {
+  id          String    @id @default(cuid())
+  tokenHash   String    @unique
+  userId      String?
+  adminUserId String?
+  expiresAt   DateTime
+  reauthAt    DateTime?
+  ip          String?
+  userAgent   String?
+  createdAt   DateTime  @default(now())
+
+  user      User?      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  adminUser AdminUser? @relation(fields: [adminUserId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([adminUserId])
+  @@index([expiresAt])
+}
+
+model SecureToken {
+  id            String    @id @default(cuid())
+  tokenHash     String    @unique
+  purpose       String
+  userId        String?
+  applicationId String?
+  payloadJson   String    @default("{}")
+  expiresAt     DateTime
+  usedAt        DateTime?
+  createdAt     DateTime  @default(now())
+
+  user        User?        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  application Application? @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+
+  @@index([purpose, expiresAt])
+  @@index([applicationId])
+}
+
+// ---------------------------------------------------------------------------
+// Assessment & application
+// ---------------------------------------------------------------------------
+
+model AssessmentDraft {
+  id           String   @id @default(cuid())
+  publicId     String   @unique
+  answersJson  String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  expiresAt    DateTime
+}
+
+model Application {
+  id                     String    @id @default(cuid())
+  reference              String    @unique
+  publicId               String    @unique
+  userId                 String?
+  status                 String    @default("DRAFT")
+  preliminaryDecision    String?
+  preliminaryReasonCodes String? // JSON string[]
+  rulesetId              String?
+  assessmentJson         String? // sanitised assessment snapshot
+  selfApplying           Boolean   @default(true)
+  state                  String?
+  zip                    String?
+  selectedDebtTotalCents Int       @default(0)
+  submittedAt            DateTime?
+  offerReadyAt           DateTime?
+  completedAt            DateTime?
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  user         User?          @relation(fields: [userId], references: [id], onDelete: SetNull)
+  ruleset      ProgrammeRuleSet? @relation(fields: [rulesetId], references: [id], onDelete: SetNull)
+  statusEvents ApplicationStatusEvent[]
+  debts        DebtAccount[]
+  connections  FinancialConnection[]
+  identityDocs IdentityDocument[]
+  statements   DebtStatementDocument[]
+  personalInfo PersonalInformationSubmission[]
+  decisions    EligibilityDecision[]
+  offers       AssistanceOffer[]
+  consents     ConsentRecord[]
+  payments     ContributionPayment[]
+  financeReviews FinanceReview[]
+  allocations  AssistanceAllocation[]
+  creditorInstructions CreditorPaymentInstruction[]
+  refunds      RefundCase[]
+  notifications Notification[]
+  secureTokens SecureToken[]
+  messages     Message[]
+
+  @@index([userId, status])
+  @@index([status, createdAt])
+  @@index([state])
+}
+
+model ApplicationStatusEvent {
+  id            String   @id @default(cuid())
+  applicationId String
+  fromStatus    String?
+  toStatus      String
+  actorType     String // APPLICANT | ADMIN | SYSTEM
+  actorId       String?
+  reason        String?
+  createdAt     DateTime @default(now())
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+
+  @@index([applicationId, createdAt])
+}
+
+model Message {
+  id            String    @id @default(cuid())
+  applicationId String
+  authorType    String // APPLICANT | CREDIT_SAINT
+  authorId      String?
+  body          String
+  readAt        DateTime?
+  createdAt     DateTime  @default(now())
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+
+  @@index([applicationId, createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// Debts & financial data
+// ---------------------------------------------------------------------------
+
+model DebtAccount {
+  id                  String    @id @default(cuid())
+  applicationId       String
+  creditorName        String
+  nickname            String?
+  accountType         String // CREDIT_CARD | STORE_CARD
+  maskedAccountRef    String?
+  balanceCents        Int
+  creditLimitCents    Int?
+  minimumPaymentCents Int?
+  isMaxedOut          Boolean   @default(false)
+  isOverdue           Boolean   @default(false)
+  dataSource          String // PLAID | MANUAL | DOCUMENT_VERIFIED | ADMIN_CORRECTED
+  sourceStatus        String    @default("ACTIVE")
+  sourceTimestamp     DateTime?
+  isSelected          Boolean   @default(false)
+  priority            Int?
+  verifiedBalanceCents Int?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  statements  DebtStatementDocument[]
+  instructions CreditorPaymentInstruction[]
+
+  @@index([applicationId, isSelected, priority])
+}
+
+model FinancialConnection {
+  id                   String    @id @default(cuid())
+  applicationId        String
+  provider             String
+  providerItemId       String
+  institutionName      String
+  status               String    @default("ACTIVE")
+  accessTokenCiphertext String?
+  lastSyncedAt         DateTime?
+  createdAt            DateTime  @default(now())
+
+  application Application       @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  snapshots   LiabilitySnapshot[]
+
+  @@index([applicationId])
+}
+
+model LiabilitySnapshot {
+  id                String   @id @default(cuid())
+  connectionId      String
+  providerAccountId String?
+  accountType       String
+  dataJson          String
+  fetchedAt         DateTime @default(now())
+
+  connection FinancialConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+
+  @@index([connectionId, fetchedAt])
+}
+
+model IdentityDocument {
+  id                String    @id @default(cuid())
+  applicationId     String
+  side              String // FRONT | BACK | PASSPORT_BIO
+  documentType      String // DRIVERS_LICENSE | STATE_ID | PASSPORT | PERMANENT_RESIDENT_CARD
+  storageKey        String
+  originalName      String
+  mimeType          String
+  sizeBytes         Int
+  malwareScanStatus String    @default("PENDING")
+  status            String    @default("UPLOADED") // UPLOADED | APPROVED | REJECTED | MORE_INFO_REQUIRED
+  rejectionReasonCode String?
+  reviewerId        String?
+  reviewedAt        DateTime?
+  uploadedAt        DateTime  @default(now())
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  reviewer    AdminUser?  @relation("IdentityReviewer", fields: [reviewerId], references: [id], onDelete: SetNull)
+
+  @@index([applicationId, status])
+  @@index([status, uploadedAt])
+}
+
+model DebtStatementDocument {
+  id                   String    @id @default(cuid())
+  applicationId        String
+  debtAccountId        String
+  storageKey           String
+  originalName         String
+  mimeType             String
+  sizeBytes            Int
+  issueDate            DateTime
+  statementBalanceCents Int
+  status               String    @default("UPLOADED") // UPLOADED | ACCEPTED | REJECTED
+  rejectionReasonCode  String?
+  reviewerId           String?
+  reviewedAt           DateTime?
+  malwareScanStatus    String    @default("PENDING")
+  uploadedAt           DateTime  @default(now())
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  debt        DebtAccount @relation(fields: [debtAccountId], references: [id], onDelete: Cascade)
+
+  @@index([applicationId, debtAccountId, issueDate])
+  @@index([status])
+}
+
+model PersonalInformationSubmission {
+  id                  String    @id @default(cuid())
+  applicationId       String
+  ssnCiphertext       String
+  ssnKeyVersion       String
+  ssnLastFour         String
+  ssnBlindIndex       String
+  addressLine1        String
+  addressLine2        String?
+  city                String
+  state               String
+  zip                 String
+  phone               String
+  status              String    @default("PENDING_REVIEW") // PENDING_REVIEW | APPROVED | REJECTED | NEEDS_CORRECTION
+  rejectionReasonCode String?
+  reviewerId          String?
+  reviewedAt          DateTime?
+  submittedAt         DateTime  @default(now())
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  reviewer    AdminUser?  @relation("PersonalInfoReviewer", fields: [reviewerId], references: [id], onDelete: SetNull)
+
+  @@index([applicationId, submittedAt])
+  @@index([status, submittedAt])
+  @@index([ssnBlindIndex])
+}
+
+// ---------------------------------------------------------------------------
+// Programme rules, eligibility & offers
+// ---------------------------------------------------------------------------
+
+model ProgrammeRuleSet {
+  id            String    @id @default(cuid())
+  version       String    @unique
+  name          String
+  status        String // DRAFT | TEST_ONLY | APPROVED | RETIRED
+  configJson    String
+  effectiveFrom DateTime?
+  approvedBy    String?
+  approvedAt    DateTime?
+  createdBy     String?
+  notes         String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  applications Application[]
+  decisions    EligibilityDecision[]
+  offers       AssistanceOffer[]
+
+  @@index([status])
+}
+
+model EligibilityDecision {
+  id                  String   @id @default(cuid())
+  applicationId       String
+  rulesetId           String
+  rulesetVersion      String
+  decision            String // PRELIMINARILY_ELIGIBLE | NOT_CURRENTLY_ELIGIBLE | MORE_INFORMATION_REQUIRED
+  reasonCodesJson     String
+  inputsHash          String
+  calculationTraceJson String
+  createdAt           DateTime @default(now())
+
+  application Application      @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  ruleset     ProgrammeRuleSet @relation(fields: [rulesetId], references: [id], onDelete: Restrict)
+
+  @@index([applicationId, createdAt])
+  @@index([decision])
+}
+
+model AssistanceOffer {
+  id                      String    @id @default(cuid())
+  applicationId           String
+  rulesetId               String
+  version                 Int       @default(1)
+  contributionCents       Int
+  assistanceCents         Int
+  combinedCents           Int
+  selectedDebtTotalCents  Int
+  effectiveMultiplierBps  Int
+  termsVersion            String
+  status                  String    @default("READY") // READY | ACCEPTED | EXPIRED | CANCELLED
+  calculationTraceJson    String
+  expiresAt               DateTime
+  createdAt               DateTime  @default(now())
+  updatedAt               DateTime  @updatedAt
+
+  application Application            @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  ruleset     ProgrammeRuleSet       @relation(fields: [rulesetId], references: [id], onDelete: Restrict)
+  acceptance  OfferAcceptance?
+  payments    ContributionPayment[]
+  allocation  AssistanceAllocation?
+
+  @@index([applicationId, status])
+  @@index([status, expiresAt])
+}
+
+model OfferAcceptance {
+  id           String   @id @default(cuid())
+  offerId      String   @unique
+  acceptedAt   DateTime @default(now())
+  ip           String?
+  userAgent    String?
+  termsVersion String
+  consentId    String?
+
+  offer AssistanceOffer @relation(fields: [offerId], references: [id], onDelete: Cascade)
+}
+
+model ConsentRecord {
+  id            String   @id @default(cuid())
+  userId        String?
+  applicationId String?
+  type          String
+  version       String
+  granted       Boolean
+  textSnapshot  String
+  ip            String?
+  createdAt     DateTime @default(now())
+
+  user        User?        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  application Application? @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+
+  @@index([userId, type])
+  @@index([applicationId, type])
+}
+
+// ---------------------------------------------------------------------------
+// Payments, finance & creditor operations
+// ---------------------------------------------------------------------------
+
+model PaymentMethodReference {
+  id                    String   @id @default(cuid())
+  userId                String
+  providerCode          String
+  providerCustomerRef   String
+  providerMethodRef     String // opaque token only — never PAN/CVV
+  brand                 String
+  lastFour              String
+  expMonth              Int?
+  expYear               Int?
+  isDefault             Boolean  @default(false)
+  status                String   @default("ACTIVE") // ACTIVE | DETACHED | EXPIRED
+  consentRecordId       String?
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  user     User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  payments ContributionPayment[]
+
+  @@index([userId, status])
+}
+
+model ContributionPayment {
+  id                   String    @id @default(cuid())
+  applicationId        String
+  offerId              String?
+  paymentMethodRefId   String?
+  amountCents          Int
+  currency             String    @default("USD")
+  status               String    @default("CREATED") // CREATED | PENDING | SUCCEEDED | FAILED | REFUNDED | SANDBOX
+  providerCode         String
+  providerPaymentRef   String?
+  providerEventRef     String?
+  idempotencyKey       String    @unique
+  receiptNumber        String?
+  paymentMode          String    @default("SANDBOX") // SANDBOX | LIVE
+  failureReason        String?
+  paidAt               DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  application      Application            @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  offer            AssistanceOffer?       @relation(fields: [offerId], references: [id], onDelete: SetNull)
+  paymentMethodRef PaymentMethodReference? @relation(fields: [paymentMethodRefId], references: [id], onDelete: SetNull)
+  refunds          RefundCase[]
+
+  @@index([applicationId, status])
+  @@index([providerCode, providerPaymentRef])
+}
+
+model FinanceReview {
+  id            String    @id @default(cuid())
+  applicationId String
+  status        String    @default("PENDING") // PENDING | APPROVED | REJECTED
+  reasonCode    String?
+  notes         String?
+  reviewerId    String?
+  decidedAt     DateTime?
+  createdAt     DateTime  @default(now())
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  reviewer    AdminUser?  @relation("FinanceReviewer", fields: [reviewerId], references: [id], onDelete: SetNull)
+
+  @@index([status, createdAt])
+  @@index([applicationId])
+}
+
+model AssistanceAllocation {
+  id            String   @id @default(cuid())
+  applicationId String
+  offerId       String   @unique
+  totalCents    Int
+  status        String   @default("PLANNED") // PLANNED | IN_PROGRESS | COMPLETED | BLOCKED
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  application  Application                 @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  offer        AssistanceOffer             @relation(fields: [offerId], references: [id], onDelete: Restrict)
+  instructions CreditorPaymentInstruction[]
+
+  @@index([applicationId])
+}
+
+model Creditor {
+  id                 String   @id @default(cuid())
+  name               String   @unique
+  paymentMethodsJson String
+  reviewStatus       String   @default("NEEDS_REVIEW") // NEEDS_REVIEW | APPROVED | BLOCKED
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  instructions CreditorPaymentInstruction[]
+}
+
+model CreditorPaymentInstruction {
+  id            String   @id @default(cuid())
+  applicationId String
+  allocationId  String
+  debtAccountId String
+  creditorId    String
+  priority      Int
+  amountCents   Int
+  status        String   @default("PENDING") // PENDING | APPROVED | PROCESSING | SUCCESSFUL | FAILED | RETRYING | REQUIRES_FINANCE_REVIEW | CANCELLED
+  method        String   @default("AUTOMATED") // AUTOMATED | MANUAL
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  application Application             @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  allocation  AssistanceAllocation    @relation(fields: [allocationId], references: [id], onDelete: Cascade)
+  debt        DebtAccount             @relation(fields: [debtAccountId], references: [id], onDelete: Restrict)
+  creditor    Creditor                @relation(fields: [creditorId], references: [id], onDelete: Restrict)
+  attempts    CreditorPaymentAttempt[]
+
+  @@index([allocationId, priority])
+  @@index([status])
+}
+
+model CreditorPaymentAttempt {
+  id             String    @id @default(cuid())
+  instructionId  String
+  attemptNumber  Int
+  status         String // SUCCESSFUL | FAILED | PENDING | UNKNOWN
+  providerCode   String?
+  providerRef    String?
+  errorCode      String?
+  errorMessage   String?
+  idempotencyKey String    @unique
+  executedById   String?
+  executedAt     DateTime  @default(now())
+  proofStorageKey String?
+  confirmationRef String?
+
+  instruction CreditorPaymentInstruction @relation(fields: [instructionId], references: [id], onDelete: Cascade)
+  executedBy  AdminUser?                  @relation("AttemptExecutor", fields: [executedById], references: [id], onDelete: SetNull)
+
+  @@index([instructionId, attemptNumber])
+}
+
+model RefundCase {
+  id            String    @id @default(cuid())
+  applicationId String
+  paymentId     String?
+  amountCents   Int
+  status        String    @default("FLAGGED") // FLAGGED | APPROVED | EXECUTED | REJECTED
+  reason        String
+  approverId    String?
+  executorId    String?
+  executedAt    DateTime?
+  providerRef   String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  application Application          @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  payment     ContributionPayment? @relation(fields: [paymentId], references: [id], onDelete: SetNull)
+  approver    AdminUser?           @relation("RefundApprover", fields: [approverId], references: [id], onDelete: SetNull)
+  executor    AdminUser?           @relation("RefundExecutor", fields: [executorId], references: [id], onDelete: SetNull)
+
+  @@index([status, createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// Notifications, audit, integration
+// ---------------------------------------------------------------------------
+
+model Notification {
+  id            String    @id @default(cuid())
+  userId        String?
+  applicationId String?
+  channel       String    @default("IN_APP")
+  title         String
+  body          String
+  status        String    @default("UNREAD") // UNREAD | READ
+  createdAt     DateTime  @default(now())
+  readAt        DateTime?
+
+  user        User?        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  application Application? @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+
+  @@index([userId, status, createdAt])
+}
+
+model EmailMessage {
+  id           String    @id @default(cuid())
+  to           String
+  subject      String
+  template     String
+  html         String
+  text         String
+  status       String    @default("QUEUED") // QUEUED | SENT | FAILED
+  provider     String    @default("local_outbox")
+  metadataJson String?
+  error        String?
+  sentAt       DateTime?
+  createdAt    DateTime  @default(now())
+
+  @@index([to, createdAt])
+  @@index([status])
+}
+
+model AuditEvent {
+  id           String   @id @default(cuid())
+  actorType    String // APPLICANT | ADMIN | SYSTEM | PROVIDER
+  actorId      String?
+  action       String
+  entityType   String
+  entityId     String?
+  metadataJson String   @default("{}")
+  ip           String?
+  prevHash     String?
+  hash         String
+  createdAt    DateTime @default(now())
+
+  @@index([entityType, entityId, createdAt])
+  @@index([actorType, actorId, createdAt])
+  @@index([action, createdAt])
+}
+
+model IntegrationEvent {
+  id             String    @id @default(cuid())
+  provider       String
+  eventId        String
+  eventType      String
+  status         String    @default("RECEIVED") // RECEIVED | PROCESSED | IGNORED | FAILED
+  payloadJson    String
+  signatureValid Boolean   @default(false)
+  error          String?
+  receivedAt     DateTime  @default(now())
+  processedAt    DateTime?
+
+  @@unique([provider, eventId])
+  @@index([provider, status, receivedAt])
+}
+
+model Job {
+  id          String    @id @default(cuid())
+  type        String
+  payloadJson String    @default("{}")
+  status      String    @default("PENDING") // PENDING | RUNNING | DONE | FAILED
+  runAt       DateTime  @default(now())
+  attempts    Int       @default(0)
+  lastError   String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([status, runAt])
+}
